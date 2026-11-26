@@ -2,7 +2,7 @@ use serde::Serialize;
 use std::{
     collections::BTreeSet,
     net::{IpAddr, UdpSocket},
-    process::Command,
+    ptr,
 };
 
 const ROUTE_PROBE_ADDR: &str = "192.0.2.1:80";
@@ -14,7 +14,13 @@ pub struct LocalIpInfo {
 }
 
 #[tauri::command]
-pub fn network_get_local_ips() -> Result<LocalIpInfo, String> {
+pub async fn network_get_local_ips() -> Result<LocalIpInfo, String> {
+    tauri::async_runtime::spawn_blocking(collect_local_ips)
+        .await
+        .map_err(|err| err.to_string())
+}
+
+fn collect_local_ips() -> LocalIpInfo {
     let mut default_outbound_ip: Option<String> = None;
 
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
@@ -28,7 +34,12 @@ pub fn network_get_local_ips() -> Result<LocalIpInfo, String> {
         }
     }
 
-    let mut all_ips = collect_system_ips();
+    let mut all_ips = BTreeSet::new();
+    for ip in interface_addresses() {
+        if !ip.is_loopback() {
+            all_ips.insert(ip.to_string());
+        }
+    }
     let mut ordered = Vec::<String>::new();
     if let Some(default_ip) = default_outbound_ip {
         ordered.push(default_ip.clone());
@@ -36,99 +47,92 @@ pub fn network_get_local_ips() -> Result<LocalIpInfo, String> {
     }
     ordered.extend(all_ips);
 
-    Ok(LocalIpInfo { ips: ordered })
+    LocalIpInfo { ips: ordered }
 }
 
-fn collect_system_ips() -> BTreeSet<String> {
-    #[cfg(target_os = "windows")]
-    {
-        collect_ips_windows()
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        let from_ip = run_and_parse("ip", &["-o", "addr", "show"], |line| {
-            extract_ip_tokens(line, &["inet", "inet6"])
-        });
-        if !from_ip.is_empty() {
-            return from_ip;
-        }
-        run_and_parse("ifconfig", &[], |line| {
-            extract_ip_tokens(line, &["inet", "inet6", "inet addr"])
-        })
-    }
-}
-
-#[cfg(target_os = "windows")]
-fn collect_ips_windows() -> BTreeSet<String> {
-    run_and_parse("ipconfig", &[], |line| {
-        if !line.contains("IPv4") && !line.contains("IPv6") {
-            return Vec::new();
-        }
-        let Some((_, right)) = line.split_once(':') else {
-            return Vec::new();
-        };
-        extract_ip_from_segment(right)
-            .into_iter()
-            .map(|ip| ip.to_string())
-            .collect()
-    })
-}
-
-fn run_and_parse<F>(cmd: &str, args: &[&str], line_parser: F) -> BTreeSet<String>
-where
-    F: Fn(&str) -> Vec<String>,
-{
-    let mut set = BTreeSet::<String>::new();
-    let output = Command::new(cmd).args(args).output();
-    let Ok(output) = output else {
-        return set;
+#[cfg(windows)]
+fn interface_addresses() -> Vec<IpAddr> {
+    use windows_sys::Win32::{
+        Foundation::{ERROR_BUFFER_OVERFLOW, NO_ERROR},
+        NetworkManagement::{
+            IpHelper::{GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH},
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_IN, SOCKADDR_IN6},
     };
-    if !output.status.success() {
-        return set;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        for ip in line_parser(line) {
-            if is_non_loopback_ip(&ip) {
-                set.insert(ip);
+
+    let mut size = 15 * 1024u32;
+    loop {
+        // u64 storage provides the alignment required by IP_ADAPTER_ADDRESSES_LH.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let head = buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        // On success the linked lists and socket addresses live in buffer.
+        unsafe {
+            match GetAdaptersAddresses(AF_UNSPEC.into(), 0, ptr::null(), head, &mut size) {
+                ERROR_BUFFER_OVERFLOW => continue,
+                NO_ERROR => {}
+                _ => return Vec::new(),
             }
+            let mut ips = Vec::new();
+            let mut adapter = head;
+            while let Some(entry) = adapter.as_ref() {
+                adapter = entry.Next;
+                if entry.OperStatus != IfOperStatusUp {
+                    continue;
+                }
+                let mut node = entry.FirstUnicastAddress;
+                while let Some(unicast) = node.as_ref() {
+                    node = unicast.Next;
+                    let addr = unicast.Address.lpSockaddr;
+                    if let Some(socket) = addr.as_ref() {
+                        match socket.sa_family {
+                            AF_INET => {
+                                let v4 = (*addr.cast::<SOCKADDR_IN>()).sin_addr.S_un.S_addr;
+                                ips.push(IpAddr::from(v4.to_ne_bytes()));
+                            }
+                            AF_INET6 => {
+                                let v6 = (*addr.cast::<SOCKADDR_IN6>()).sin6_addr.u.Byte;
+                                ips.push(IpAddr::from(v6));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            return ips;
         }
     }
-    set
 }
 
-#[cfg(not(target_os = "windows"))]
-fn extract_ip_tokens(line: &str, prefixes: &[&str]) -> Vec<String> {
-    let mut found = Vec::<String>::new();
-    for prefix in prefixes {
-        if let Some(rest) = line.split(prefix).nth(1) {
-            for token in rest.split_whitespace() {
-                if let Some(ip) = extract_ip_from_segment(token) {
-                    found.push(ip.to_string());
+#[cfg(unix)]
+fn interface_addresses() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    let mut head = ptr::null_mut();
+    // getifaddrs owns the list until freeifaddrs. The address family determines
+    // which platform-specific sockaddr layout libc provides for each entry.
+    unsafe {
+        if libc::getifaddrs(&mut head) != 0 {
+            return ips;
+        }
+        let mut node = head;
+        while let Some(entry) = node.as_ref() {
+            node = entry.ifa_next;
+            let addr = entry.ifa_addr;
+            if !addr.is_null() {
+                match i32::from((*addr).sa_family) {
+                    libc::AF_INET => {
+                        let v4 = (*addr.cast::<libc::sockaddr_in>()).sin_addr.s_addr;
+                        ips.push(IpAddr::from(v4.to_ne_bytes()));
+                    }
+                    libc::AF_INET6 => {
+                        let v6 = (*addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr;
+                        ips.push(IpAddr::from(v6));
+                    }
+                    _ => {}
                 }
             }
         }
+        libc::freeifaddrs(head);
     }
-    found
-}
-
-fn extract_ip_from_segment(segment: &str) -> Option<IpAddr> {
-    let cleaned = segment
-        .trim()
-        .trim_matches(|c: char| c == ':' || c == '(' || c == ')' || c == ',');
-    let no_prefix = cleaned.strip_prefix("addr:").unwrap_or(cleaned);
-    let no_scope = no_prefix.split('%').next().unwrap_or(no_prefix);
-    let no_mask = no_scope.split('/').next().unwrap_or(no_scope);
-    no_mask.parse::<IpAddr>().ok()
-}
-
-fn is_non_loopback_ip(ip: &str) -> bool {
-    let Ok(addr) = ip.parse::<IpAddr>() else {
-        return false;
-    };
-    match addr {
-        IpAddr::V4(v4) => !v4.is_loopback(),
-        IpAddr::V6(v6) => !v6.is_loopback(),
-    }
+    ips
 }

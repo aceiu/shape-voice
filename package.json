@@ -4,7 +4,7 @@
   "version": "0.0.1",
   "scripts": {
     "tauri": "tauri",
-    "cleanse": "sh ./scripts/clean.sh"
+    "erase": "sh ./scripts/erase.sh"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.11.4"
